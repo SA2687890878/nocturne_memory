@@ -115,7 +115,12 @@ async def test_out_of_range_and_missing_uri_are_explicit_errors(mcp_module, grap
     await _seed(graph_service)
     assert "exceeds total lines (4)" in await mcp_module.read_memory("core://progressive_probe", start_line=5)
     assert (await mcp_module.read_memory("core://does_not_exist", detail="summary")).startswith("Error:")
-    assert (await mcp_module.read_memory("system://boot", detail="summary")).startswith("Error:")
+    boot_default = await mcp_module.read_memory("system://boot")
+    boot_summary = await mcp_module.read_memory("system://boot", detail="summary")
+    assert not boot_summary.startswith("Error:")
+    assert boot_summary == boot_default
+    assert (await mcp_module.read_memory("system://boot", start_line=1)).startswith("Error:")
+    assert (await mcp_module.read_memory("system://index/core", detail="summary")).startswith("Error:")
     assert (await mcp_module.read_memory("system://random/core", end_line=2)).startswith("Error:")
 
 

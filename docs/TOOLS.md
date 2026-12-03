@@ -19,7 +19,7 @@
 - 只需局部原文时使用 `read_memory(uri, start_line=1, end_line=30)`，返回行号、总行数和版本 ID。该入口减少返回上下文，底层仍读取所请求记忆的正文后切片；不是数据库行级流式读取，也不是硬 Token 上限。
 - 摘要、局部原文和完整正文是不同披露范围；可以补读尚未获取的范围，复用同一版本已读内容，版本变化后不要拼接新旧行段。
 - 修改或删除前仍需读取完整正文；摘要或局部读取不满足这一要求。
-- 系统 URI 保持原调用方式，不支持 detail="summary" 或正文行范围。
+- 系统 URI 不支持正文行范围；`system://boot` 本身为摘要视图并兼容 `detail="summary"`，其余系统 URI 保持原调用方式，不支持 `detail="summary"`。
 
 **特殊系统 URI：**
 - `system://boot` — 加载 Dashboard Settings / `config.json` 中配置的 Boot URIs；使用命名空间时优先读取当前 namespace 的配置，未设置时降级到全局 Boot URIs

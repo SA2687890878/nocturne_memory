@@ -301,8 +301,9 @@ async def read_memory(
 
     同一会话中某 URI 已成功读取后，复用已读内容，不要重复读取；仅在正文已更新、明确需要最新版本或需补充尚未读取的层级/行段时继续读取。同一 Memory ID 的已读行段应复用，版本变化后不要拼接新旧正文。
 
-    参数：uri — 记忆 URI，也支持 system://boot、system://index/<domain>、system://recent 等系统视图；detail — full（默认）或 summary；start_line/end_line — 可选正文行范围，仅 full 支持。系统视图不支持这些披露选项。
+    参数：uri — 记忆 URI，也支持 system://boot、system://index/<domain>、system://recent 等系统视图；detail — full（默认）或 summary；start_line/end_line — 可选正文行范围，仅 full 支持。系统视图不支持行范围；除 system://boot 本身为摘要视图并兼容 detail="summary" 外，其余系统视图不支持 detail="summary"。
     """
+    stripped = uri.strip()
     if detail not in {"full", "summary"}:
         return "Error: detail must be 'full' or 'summary'."
     has_line_range = start_line is not None or end_line is not None
@@ -313,7 +314,16 @@ async def read_memory(
         return "Error: end_line must be greater than or equal to start_line."
     if detail == "summary" and has_line_range:
         return "Error: line ranges require detail='full'."
-    if uri.strip().startswith("system://") and (detail != "full" or has_line_range):
+    # system://boot 本身只交付预算内摘要，兼容 detail="summary" 以避免 Agent 启动调用报错
+    if stripped == "system://boot":
+        if has_line_range:
+            return "Error: detail and line ranges apply to memory URIs, not system views."
+        ns = get_namespace()
+        from db import get_preset_service
+        preset_service = get_preset_service()
+        current_core_uris = await preset_service.get_boot_uris(ns)
+        return await generate_boot_memory_view(current_core_uris)
+    if stripped.startswith("system://") and (detail != "full" or has_line_range):
         return "Error: detail and line ranges apply to memory URIs, not system views."
     if detail == "summary":
         try:
@@ -323,15 +333,7 @@ async def read_memory(
 
     # HARDCODED SYSTEM INTERCEPTIONS
     # These bypass the database lookup to serve dynamic system content
-    if uri.strip() == "system://boot":
-        ns = get_namespace()
-        from db import get_preset_service
-        preset_service = get_preset_service()
-        current_core_uris = await preset_service.get_boot_uris(ns)
-        return await generate_boot_memory_view(current_core_uris)
-
     # system://index/<domain>
-    stripped = uri.strip()
     if stripped.startswith("system://index/"):
         domain_filter = stripped[len("system://index/") :].strip("/")
         if not domain_filter:
