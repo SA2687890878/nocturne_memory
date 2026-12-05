@@ -142,7 +142,7 @@ cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_blind_eval.py --ga
 cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
 ```
 
-本轮复跑结果：`317 passed`；离线 40 条 `GATE PASS recall_at_10=0.975 mrr=0.8833`；隔离 E2E 40 条 `GATE PASS recall_at_10=0.95 mrr=0.8365`。
+本轮复跑结果：加固前 `317 passed`；加固后 `325 passed`；离线 40 条 `GATE PASS recall_at_10=0.975 mrr=0.8833`；隔离 E2E 40 条 `GATE PASS recall_at_10=1.0 mrr=0.8865`。
 
 ### 预算边界（必须说清楚）
 
@@ -150,9 +150,10 @@ cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
 
 - 默认路径省 token 有效：7 个代表性任务省 54.51%–90.95%；全库 71 个当前 URI 的摘要口径省 71.81%。
 - 摘要预算在 `search_memory`、`read_memory(detail="summary")`、`system://boot`、`semantic_search_memory` 四个入口都生效，`used <= budget`。
-- `include_snippets=true` 的正文片段、别名行、boot 的 recent 元数据、semantic 候选的距离/domain/lifecycle/ID 等固定元数据，不计入摘要预算；显式 `token_budget=0` 时仍有 L0 元数据底（约 485–714 tokens 视入口而定）。
-- `read_memory(start_line,end_line)` 和 full 读取是显式正文披露路径，没有响应级硬上限；full 读取父节点时还会附带 children 元数据。
-- 结论：**默认按需加载 + 渐进披露 + 摘要预算达标；如果验收标准是“任何一次响应都有硬 token 上限”，还需要下一轮补 snippet/别名计数、可选响应级预算和 range/full 上限。**
+- 加固后 `include_snippets=true` 的正文片段和别名行与摘要共用同一预算；超预算显式 `OMITTED/TRUNCATED`，不再悄悄增加。显式 `token_budget=0` 时仍有 L0 元数据底（约 485–714 tokens 视入口而定）；元数据（URI/优先级/disclosure/距离/生命周期/ID）仍在预算外。
+- `read_memory(start_line,end_line)` 默认最多 200 行，超限给出续读入口；full 读取父节点的 children 默认最多 10 条，并标注 `showing 10/15`。两项都可用 `read_range_max_lines` / `read_full_max_children` 调整，0 表示不限制。
+- `system://boot` 的 recent 引导块可用 `boot_recent_limit=0` 关闭；实测 730 → 562 tokens。
+- 结论：**默认按需加载 + 渐进披露 + 摘要/片段/别名预算已达标；仍有元数据底，不是整包响应硬上限。**
 
 ### 独立审计门禁
 
@@ -164,7 +165,7 @@ cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
 | 缺失摘要不回退正文 | PASS |
 | partial 不绕过摘要预算 | PASS |
 | 默认不返回 snippet | PASS |
-| 完整响应的硬 token 上限 | **未实现（已知边界）** |
-| snippet / alias 计入预算 | **未实现（显式 opt-in 时仍会超出摘要预算）** |
-| full / range 正文有上限 | **未实现（显式正文读取路径）** |
-| 稳定召回 N01/N05/H01 | **仍有漏召回，属下一步 query 改写/语义重排** |
+| 完整响应的硬 token 上限 | 部分实现：summary/snippet/alias 共用预算；元数据仍在预算外 |
+| snippet / alias 计入预算 | PASS（超预算显式省略/截断） |
+| full / range 正文有上限 | PASS（range 默认 200 行；children 默认 10 条） |
+| 稳定召回 N01/N05/H01 | PASS（加固后 40 条 E2E recall@10=1.0；H01 rank 1；H17 为同节点别名） |
