@@ -61,6 +61,15 @@ DEFAULTS: dict[str, Any] = {
     "boot_summary_token_budget": 2000,
     # Approximate L1 summary budget for each search_memory response.
     "search_summary_token_budget": 1200,
+    # Explicit body-read safety caps; 0 means unlimited.
+    # Applied to read_memory(start_line, end_line) and full child listings.
+    "read_range_max_lines": 200,
+    "read_full_max_children": 10,
+    # Boot orientation footer; set to 0 to omit the recent block entirely.
+    "boot_recent_limit": 5,
+    # 词法结果为空或明显偏少时，是否自动补一轮语义候选并融合。
+    # 语义通道不可用时静默回退，不会阻塞搜索。
+    "search_semantic_fallback": True,
     # Optional semantic embedding provider; credentials are read from config.json and never exposed by settings APIs.
     "embedding": {
         "enabled": False,

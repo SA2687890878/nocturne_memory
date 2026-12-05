@@ -69,6 +69,7 @@ from locales import t
 from web_app import FRONTEND_DIR, build_web_app
 from frontend_builder import get_frontend_builder
 from semantic_search import search_semantic_memories
+from hybrid_search import search_with_semantic_fallback
 from system_diagnostics import diagnose_memory_database
 from semantic_sync import sync_configured_vector_index
 
@@ -895,7 +896,7 @@ async def search_memory(
     query: str, domain: Optional[str] = None, limit: int = 10, include_obsolete: bool = False,
     include_partial: bool = False, token_budget: Optional[int] = None, include_snippets: bool = False,
 ) -> str:
-    '按路径和关键词全文检索。自然语言问题先压缩为 2-5 个有区分度的关键词/短语，不要直接提交完整问题长句；优先使用记忆标题或正文中的专有术语。默认只返回严格匹配与策展短语别名的元数据和摘要，不返回正文片段。首轮保持 include_partial=false、include_snippets=false；此时不会自动返回 OR/PARTIAL 兜底候选。只有首轮无结果或已确认命中词与目标主题直接相关时，才可二次显式开启 include_partial=true。严格命中也只是词法候选，必须核对 URI、标题和主题。除非用户明确要求原文片段，不要开启 include_snippets；已知 URI 或纯定位/列表任务可显式 token_budget=0 获取 L0；判断陌生候选是否相关时保留默认摘要预算获取 L1，不要全局默认 0。摘要足够即停止，正文细节影响结论时才 read_memory(uri)。\n\n参数：query — 搜索词；domain — 可选域过滤；limit — 返回数量，默认 10；include_obsolete — 是否包含 obsolete 记忆，默认 false；include_partial — 是否补充部分匹配，默认 false；token_budget — 摘要预算，默认使用服务端配置；include_snippets — 是否附带正文片段，默认 false。需要语义改写召回时可另行调用 semantic_search_memory。'
+    '按路径和关键词全文检索。自然语言问题先压缩为 2-5 个有区分度的关键词/短语，不要直接提交完整问题长句；优先使用记忆标题或正文中的专有术语。默认返回严格匹配与策展短语别名的元数据和摘要，不返回正文片段；当词法结果为空或明显偏少时，会自动补一轮语义候选并融合，语义候选标为 SEMANTIC，仍需核对 URI、标题和主题。首轮保持 include_partial=false、include_snippets=false；此时不会自动返回 OR/PARTIAL 兜底候选。只有首轮无结果或已确认命中词与目标主题直接相关时，才可二次显式开启 include_partial=true。严格命中也只是词法候选，必须核对 URI、标题和主题。除非用户明确要求原文片段，不要开启 include_snippets；已知 URI 或纯定位/列表任务可显式 token_budget=0 获取 L0；判断陌生候选是否相关时保留默认摘要预算获取 L1，不要全局默认 0。摘要足够即停止，正文细节影响结论时才 read_memory(uri)。\n\n参数：query — 搜索词；domain — 可选域过滤；limit — 返回数量，默认 10；include_obsolete — 是否包含 obsolete 记忆，默认 false；include_partial — 是否补充部分匹配，默认 false；token_budget — 摘要预算，默认使用服务端配置；include_snippets — 是否附带正文片段，默认 false。需要纯语义检索时可另行调用 semantic_search_memory。'
     search = get_search_indexer()
 
     try:
@@ -913,10 +914,16 @@ async def search_memory(
             if token_budget < 0 or token_budget > 20000:
                 return "Error: token_budget must be between 0 and 20000."
 
-        results = await search.search(
-            query, limit, domain, namespace=get_namespace(),
-            include_obsolete=include_obsolete, include_partial=include_partial,
+        results, _recall_lane = await search_with_semantic_fallback(
+            search,
+            query,
+            limit=limit,
+            domain=domain,
+            namespace=get_namespace(),
+            include_obsolete=include_obsolete,
+            include_partial=include_partial,
             include_snippets=include_snippets,
+            semantic_enabled=bool(_cfg.get("search_semantic_fallback")),
         )
         if not results:
             scope = f"in '{domain}'" if domain else "across all domains"
@@ -924,6 +931,21 @@ async def search_memory(
 
         lines = [f"Found {len(results)} matches for '{query}':", ""]
         used_summary_tokens = 0
+        # Budget covers summary + optional snippets + alias navigation lines.
+        # Metadata such as URI/priority/disclosure remains outside the budget.
+        def append_budgeted(text: str, label: str) -> None:
+            nonlocal used_summary_tokens
+            required = _estimate_context_tokens(text)
+            remaining = max(0, token_budget - used_summary_tokens)
+            if required <= remaining:
+                lines.append(text)
+                used_summary_tokens += required
+            elif remaining > 0:
+                delivered = _truncate_utf8_to_token_budget(text, remaining)
+                lines.append(f"{label} [TRUNCATED]: {delivered}... (budget reached)")
+                used_summary_tokens = token_budget
+            else:
+                lines.append(f"{label} [OMITTED]: token budget reached.")
         for item in results:
             uri = item.get("uri", make_uri(item.get("domain", DEFAULT_DOMAIN), item["path"]))
             lines.append(f"- {uri}")
@@ -935,6 +957,8 @@ async def search_memory(
                 )
             elif item.get("match_type") == "strict":
                 lines.append("  Match: STRICT (all query terms)")
+            elif item.get("match_type") == "semantic":
+                lines.append("  Match: SEMANTIC (vector candidate; verify relevance)")
             lines.append(f"  Priority: {item['priority']}")
             if item.get("disclosure") and not is_partial_fallback:
                 lines.append(f"  Disclosure: {item['disclosure']}")
@@ -961,18 +985,27 @@ async def search_memory(
                 lines.append(f"  Summary [{summary_status}]: (no summary; body was not expanded)")
 
             if include_snippets and item.get("snippet"):
-                lines.append(f"  Body snippet: {item['snippet']}")
+                append_budgeted(f"  Body snippet: {item['snippet']}", "Body snippet")
             if item.get("expandable") and not is_partial_fallback:
                 lines.append(f"  Full content: read_memory(\"{uri}\")")
             elif is_partial_fallback:
                 lines.append("  Expand only after confirming this URI is directly relevant.")
             for alias in item.get("aliases", []):
-                lines.append(f"  Alias: {alias['uri']} (Priority: {alias['priority']})")
+                append_budgeted(
+                    f"  Alias: {alias['uri']} (Priority: {alias['priority']})",
+                    "Alias",
+                )
                 if alias.get("disclosure"):
-                    lines.append(f"    Disclosure: {alias['disclosure']}")
+                    append_budgeted(
+                        f"    Disclosure: {alias['disclosure']}",
+                        "Alias disclosure",
+                    )
             lines.append("")
 
-        lines.append(f"Summary budget: {used_summary_tokens}/{token_budget} estimated tokens.")
+        lines.append(
+            f"Summary budget: {used_summary_tokens}/{token_budget} estimated tokens "
+            "(summary/snippet/alias)."
+        )
         if not include_snippets:
             lines.append("Body snippets omitted; use include_snippets=true when needed.")
         return "\n".join(lines)

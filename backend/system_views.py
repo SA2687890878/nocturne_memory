@@ -98,13 +98,28 @@ async def fetch_and_format_memory(
         last = min(end_line if end_line is not None else total, total)
         if first > total:
             raise ValueError(f"start_line {first} exceeds total lines ({total}).")
+        try:
+            configured_max_lines = _cfg.get("read_range_max_lines")
+            max_lines = 200 if configured_max_lines is None else max(0, int(configured_max_lines))
+        except (TypeError, ValueError):
+            max_lines = 200
+        truncated_by_cap = bool(max_lines and last - first + 1 > max_lines)
+        if truncated_by_cap:
+            last = first + max_lines - 1
         lines.extend([
             f"Content lines: {first}-{last}/{total}",
             "Partial body read; omitted lines and related memories were not expanded.",
             "", "=" * 60, "",
         ])
         lines.extend(f"{number}: {body_lines[number - 1]}" for number in range(first, last + 1))
-        if last < total:
+        if truncated_by_cap:
+            lines.extend([
+                "",
+                f"Range capped at {max_lines} lines; continue only if needed: "
+                f"read_memory(\"{disp_uri}\", start_line={last + 1}, "
+                f"end_line={min(last + max_lines, total)})",
+            ])
+        if last < total and not truncated_by_cap:
             lines.extend(["", f"Continue only if needed: read_memory(\"{disp_uri}\", start_line={last + 1}, end_line={min(last + 50, total)})"])
         return "\n".join(lines)
 
@@ -166,9 +181,21 @@ async def fetch_and_format_memory(
         namespace=get_namespace(),
     )
     if children:
+        total_children = len(children)
+        try:
+            configured_max_children = _cfg.get("read_full_max_children")
+            max_children = 10 if configured_max_children is None else max(0, int(configured_max_children))
+        except (TypeError, ValueError):
+            max_children = 10
+        children_truncated = bool(max_children and total_children > max_children)
+        if children_truncated:
+            children = children[:max_children]
         lines.append("=" * 60)
         lines.append("")
-        lines.append("CHILD MEMORIES (Use 'read_memory' with URI to access)")
+        lines.append(
+            "CHILD MEMORIES (Use 'read_memory' with URI to access)"
+            + (f" — showing {len(children)}/{total_children}" if children_truncated else "")
+        )
         lines.append("")
         lines.append("=" * 60)
         lines.append("")
@@ -267,6 +294,11 @@ async def generate_boot_memory_view(core_memory_uris: List[str]) -> str:
         summary_budget = 2000 if configured_budget is None else max(0, int(configured_budget))
     except (TypeError, ValueError):
         summary_budget = 2000
+    try:
+        configured_recent = _cfg.get("boot_recent_limit")
+        recent_limit = 5 if configured_recent is None else max(0, int(configured_recent))
+    except (TypeError, ValueError):
+        recent_limit = 5
     used_summary_tokens = 0
     results = []
     loaded = 0
@@ -349,12 +381,15 @@ async def generate_boot_memory_view(core_memory_uris: List[str]) -> str:
         output_parts.append("(No core memories loaded. Run migration first.)")
 
     # Recent view contains only URI / priority / disclosure / timestamp metadata,
-    # not memory bodies, so retain the small five-entry orientation aid.
-    try:
-        recent_view = await generate_recent_memories_view(limit=5, include_disclosure=False)
-        output_parts.extend(["", "---", "", recent_view])
-    except Exception:
-        pass
+    # not memory bodies, so retain the small orientation aid unless disabled.
+    if recent_limit:
+        try:
+            recent_view = await generate_recent_memories_view(
+                limit=recent_limit, include_disclosure=False
+            )
+            output_parts.extend(["", "---", "", recent_view])
+        except Exception:
+            pass
 
     return "\n".join(output_parts)
 

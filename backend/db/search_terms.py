@@ -123,6 +123,29 @@ def expand_query_alternatives(query: str) -> List[str]:
     return alternatives
 
 
+# Conservative semantic-only expansions. They never change the lexical query
+# or the user's wording; they are appended to the embedding query so that
+# colloquial phrasing can still land on the canonical memory topic.
+_SEMANTIC_QUERY_EXPANSIONS = (
+    (("点头", "批准沿用", "沿用上一轮", "上一轮已经点头"), "任务合同 授权 范围 旧批准"),
+    (("接着上次", "恢复之前", "没完成的编码", "没做完", "恢复进度"), "恢复任务 进度 交接"),
+    (("刚修改的配置", "配置确实加载", "启动时如何确认"), "配置变更 同源解析 配置加载 验证"),
+)
+
+
+def expand_query_for_semantic(query: str) -> str:
+    """Append conservative canonical terms for the semantic lane only."""
+    additions: List[str] = []
+    for triggers, terms in _SEMANTIC_QUERY_EXPANSIONS:
+        if any(trigger in query for trigger in triggers):
+            for term in terms.split():
+                if term not in additions:
+                    additions.append(term)
+    if not additions:
+        return query
+    return f"{query} {' '.join(additions)}"
+
+
 def build_document_search_terms(
     path: str,
     uri: str,

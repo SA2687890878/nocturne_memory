@@ -102,6 +102,37 @@ async def test_search_memory_omits_partial_fallback_summaries_by_default(mcp_mod
     assert "PARTIAL_SUMMARY_SENTINEL" in explicit_result
 
 
+async def test_search_memory_renders_semantic_provenance(mcp_module, monkeypatch):
+    async def fake_fallback(search, query, **kwargs):
+        return (
+            [
+                {
+                    "uri": "core://semantic_probe",
+                    "domain": "core",
+                    "path": "semantic_probe",
+                    "priority": 2,
+                    "disclosure": "when testing semantic provenance",
+                    "name": "semantic_probe",
+                    "memory_id": 1,
+                    "summary": "semantic candidate summary",
+                    "summary_status": "VALID",
+                    "expandable": True,
+                    "snippet": "",
+                    "aliases": [],
+                    "match_type": "semantic",
+                }
+            ],
+            "lexical+semantic",
+        )
+
+    monkeypatch.setattr(mcp_module, "search_with_semantic_fallback", fake_fallback)
+
+    output = await mcp_module.search_memory("换个说法的问题")
+
+    assert "core://semantic_probe" in output
+    assert "Match: SEMANTIC" in output
+
+
 async def test_mcp_tool_flow_covers_crud_alias_triggers_and_search(mcp_module, graph_service):
     created = await mcp_module.create_memory(
         "core://",
@@ -767,6 +798,114 @@ async def test_search_memory_can_include_snippets_on_demand(mcp_module, graph_se
     )
     result = await mcp_module.search_memory("snippet retrieval fixture", include_snippets=True)
     assert "Body snippet:" in result
+
+
+async def test_search_memory_budgets_snippets_even_when_explicitly_enabled(
+    mcp_module, graph_service
+):
+    await graph_service.create_memory(
+        parent_path="",
+        content="SNIPPET_BUDGET_SENTINEL " + ("filler " * 200),
+        priority=1,
+        title="snippet_budget_fixture",
+    )
+
+    result = await mcp_module.search_memory(
+        "SNIPPET_BUDGET_SENTINEL", include_snippets=True, token_budget=0
+    )
+
+    assert "Body snippet [OMITTED]" in result
+    assert "SNIPPET_BUDGET_SENTINEL" not in result.split("Body snippet", 1)[-1]
+    assert "0/0 estimated tokens (summary/snippet/alias)" in result
+
+
+async def test_search_memory_budgets_alias_lines_by_default(mcp_module, graph_service):
+    await graph_service.create_memory(
+        parent_path="",
+        content="ALIAS_BUDGET_BODY_SENTINEL canonical alias budget body.",
+        priority=1,
+        title="alias_budget_primary",
+        disclosure="When testing alias budget",
+    )
+    await mcp_module.add_alias(
+        "core://alias_budget_secondary",
+        "core://alias_budget_primary",
+        priority=2,
+        disclosure="Alias budget disclosure sentinel",
+    )
+
+    result = await mcp_module.search_memory("ALIAS_BUDGET_BODY_SENTINEL", token_budget=0)
+
+    assert "core://alias_budget_primary" in result
+    assert "Alias [OMITTED]" in result
+    assert "0/0 estimated tokens (summary/snippet/alias)" in result
+
+
+async def test_range_read_caps_lines_and_returns_continuation(mcp_module, graph_service):
+    await graph_service.create_memory(
+        parent_path="",
+        content="\n".join(f"line {index}" for index in range(1, 501)),
+        priority=1,
+        title="range_cap_fixture",
+    )
+
+    result = await mcp_module.read_memory(
+        "core://range_cap_fixture", start_line=1, end_line=500
+    )
+
+    assert "Content lines: 1-200/500" in result
+    assert "Range capped at 200 lines" in result
+    assert "line 200" in result
+    assert "line 201\n" not in result
+
+
+async def test_full_read_caps_child_listing(mcp_module, graph_service):
+    await graph_service.create_memory(
+        parent_path="",
+        content="CHILD_CAP_PARENT body.",
+        priority=1,
+        title="child_cap_parent",
+    )
+    for index in range(15):
+        await graph_service.create_memory(
+            parent_path="child_cap_parent",
+            content=f"child {index} body",
+            priority=2,
+            title=f"child_cap_{index}",
+        )
+
+    result = await mcp_module.read_memory("core://child_cap_parent")
+
+    assert "showing 10/15" in result
+    rendered = result.count("URI: core://child_cap_parent/child_cap_")
+    assert rendered == 10
+
+
+async def test_boot_can_omit_recent_orientation_block(
+    mcp_module, graph_service, monkeypatch
+):
+    from system_views import generate_boot_memory_view
+
+    import config
+
+    await graph_service.create_memory(
+        parent_path="",
+        content="BOOT_RECENT_OFF body.",
+        priority=1,
+        title="boot_recent_off",
+        disclosure="When testing boot recent off",
+    )
+
+    original_get = config.get
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key: 0 if key == "boot_recent_limit" else original_get(key),
+    )
+    boot = await generate_boot_memory_view(["core://boot_recent_off"])
+
+    assert "# Recently Modified Memories" not in boot
+    assert "core://boot_recent_off" in boot
 
 
 async def test_search_memory_respects_summary_token_budget(mcp_module, graph_service):

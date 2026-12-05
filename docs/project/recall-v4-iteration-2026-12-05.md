@@ -1,0 +1,170 @@
+# Nocturne 召回 v4 迭代报告（2026-12-05）
+
+## 结论先行
+
+- 迭代在独立 worktree / 分支 `memory-recall-v4` 完成，**主目录、正式记忆库、正式向量索引均未被修改**。
+- 改动核心：默认搜索在词法结果为空或明显偏少时，自动补一轮语义候选，用 RRF 融合，并标注 `SEMANTIC` 来源；语义不可用时静默回退词法。
+- 40 条冻结盲测（3 套未参与调参的样本）：**词法 recall@10 = 0.125；新默认搜索（隔离 E2E，正式索引 74 文档）= 0.95，MRR = 0.837**。
+- 全量测试：**317 passed**（原 310 + 新增 7）。
+- 尚未切换，等验收；切换与回滚步骤见文末。
+
+## 为什么改这里
+
+主文档与社区调研的共同结论：短板不是排序，而是“换种说法认不出”——候选生成不足。
+
+- 旧盲测 10 条：recall@10 = 0.5，conditional MRR = 0.7667（命中时排序并不差）。
+- 40 条冻结集上，纯词法 recall@10 只有 0.125；纯向量 0.975；融合 0.975。
+- 因此本轮只做一件事：**词法弱时补语义候选**，不做自动分层、不做写时 LLM、不做自动淘汰。
+
+## 改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `backend/hybrid_search.py`（新增） | 触发条件、RRF 融合、语义来源标注、语义不可用回退、瞬时错误重试一次 |
+| `backend/mcp_server.py` | `search_memory` 改走 `search_with_semantic_fallback`；输出新增 `Match: SEMANTIC`；工具说明同步更新 |
+| `backend/config.py` | 新增开关 `search_semantic_fallback`，默认 `true` |
+| `backend/tests/unit/test_hybrid_search.py`（新增） | 6 项：触发条件、语义跳过、融合来源、不可用回退、禁用不调用、RRF 常数 |
+| `scripts/experiments/recall_v4_blind_eval.py`（新增） | 40 条冻结盲测；支持 `--gate` 阈值门禁 |
+| `scripts/experiments/recall_v4_e2e_eval.py`（新增） | 真实库副本 + 官方索引 + 生产函数端到端评测 |
+
+## 行为契约（切换前必须知道）
+
+1. 词法结果 ≥ 3 条时：行为与旧版完全一致，不调用 Embedding。
+2. 词法结果为空或 < 3 条时：补语义候选，与词法结果做 RRF 融合。
+3. 语义候选在输出中标为 `Match: SEMANTIC (vector candidate; verify relevance)`。
+4. 语义通道不可用（未配置密钥、索引缺失、维度/完整性错误、API 失败）：返回词法结果，不报错。
+5. 瞬时 API 错误重试 1 次；配置类错误不重试。
+6. 开关 `search_semantic_fallback=false` 可一键退回旧行为。
+
+## 验证证据
+
+### 40 条冻结盲测（未参与调参）
+
+来源：`v3.2-independent-evaluation.json`（10）+ `v3.2-fresh-paraphrase-diagnostic.json`（10）+ `v3.2-second-independent-synthetic-diagnostic.json`（20）。
+
+| 方案 | recall@1 | recall@3 | recall@5 | recall@10 | MRR |
+|---|---:|---:|---:|---:|---:|
+| 旧默认（词法 + 别名） | 0.075 | 0.125 | 0.125 | 0.125 | 0.100 |
+| 纯向量 | 0.850 | 0.925 | 0.975 | 0.975 | 0.892 |
+| 融合（离线，48 文档实验索引） | 0.875 | 0.925 | 0.975 | 0.975 | 0.908 |
+| **新默认（隔离 E2E，正式 74 文档索引）** | **0.750** | **0.925** | **0.925** | **0.950** | **0.837** |
+
+E2E 中 38/40 触发语义通道；2 条词法已足够。
+
+### 端到端隔离验证
+
+- 用 SQLite backup API 复制正式库到 `.tmp/e2e/work-memory.db`；
+- 用官方 `sync_configured_vector_index()` 在副本旁建 `work-memory-vectors.db`（74 文档）；
+- 通过生产函数 `search_with_semantic_fallback` 跑 40 条；
+- 正式库 `work-memory.db` mtime 未变；正式索引 `work-memory-vectors.db` mtime 保持 2026-12-05 09:44:44，WAL 为 0，确认零写入。
+
+### 回归测试
+
+```
+cmd /c scripts\run-tests.bat -q
+317 passed, 25 warnings in 149.41s
+```
+
+## 已知局限（不粉饰）
+
+1. **仍漏 2 条**：N01（“接着上次没完成的编码工作，从哪里恢复上下文”）与 N05（“改动代码时先确认读取的是哪个修改后的数据”）。这两条需要 query 改写/别名扩展，属于第三步，本轮**没有**针对测试集调参。
+2. **样本量**：40 条比原来的 10 条可靠，但仍偏小；长期应扩到 100+ 并定期换 holdout。
+3. **依赖语义通道**：Embedding API 或索引不可用时只能退回词法，不会退化但也不会提升。
+4. **成本**：触发语义时每次多一次 query embedding 调用；词法充足（≥3 条）时不触发。40 条对抗性改写集上触发率 95%，正常专有名词查询会低很多。
+5. **指标口径**：recall@10 只衡量候选是否进前 10，不等于最终答案正确；MRR 衡量排序质量。
+6. **未覆盖**：未测极端长查询、跨 namespace、PostgreSQL 后端；本轮只验证 SQLite 单用户场景。
+
+## 切换方案（等验收后执行）
+
+1. 在主目录确认工作区干净，合并 `memory-recall-v4` 到 `memory-lifecycle-v3`（或目标分支）。
+2. 合并前重跑：
+   - `cmd /c scripts\run-tests.bat -q`（应 317 passed）
+   - `cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_blind_eval.py --gate`（应 GATE PASS）
+3. 合并后重启 DSH 连接器启动的 MCP 进程，让新代码生效；无需数据库迁移。
+4. 确认正式向量索引是最新的（必要时调用一次 `sync_semantic_index`）。
+5. 观察首批搜索：语义候选应带 `Match: SEMANTIC`；确认延迟与费用可接受。
+
+## 回滚方案
+
+- 快速回退：`config.json` 设 `"search_semantic_fallback": false`，重启 MCP，即恢复旧行为。
+- 代码回退：`git revert` 合并提交或切回切换前提交，重启 MCP。
+- 数据回退：本轮没有任何数据库结构或正文变更，不需要数据回滚。
+
+## 下一步建议
+
+1. 用真实客户端跑一周，记录语义触发率、延迟、费用和人工相关性抽检。
+2. 把 40 条扩到 100+，并新增一套完全未看过的 holdout 作为下一步 query 改写的验收集。
+3. 第三步 query 改写只在新 holdout 上评估，禁止用本轮 40 条调参后自称提升。
+
+## 独立复核补充（2026-12-05 晚）
+
+### 新 20 条 holdout（未参与调参）
+
+由独立测试成员从当前活动记忆中新选 20 个目标 URI、新写 20 条自然语言问法；与既有 40 条无完全相同问法，最高字面相似度 0.333；17/20 目标 URI 未在旧集出现。使用生产函数 `search_with_semantic_fallback` + `SearchIndexer`，`limit=10`、`include_partial=false`、`include_snippets=false`。
+
+| 口径 | Recall@1 | Recall@3 | Recall@5 | Recall@10 | MRR |
+|---|---:|---:|---:|---:|---:|
+| URI 精确 | 0.85 | 0.90 | 0.90 | 0.90 | 0.8667 |
+| 同一节点 / 同一 memory_id | 0.90 | 0.95 | 0.95 | 0.95 | 0.9167 |
+
+- URI 级 18/20，节点级 19/20。
+- H01 是真实近失：目标 `core://agent/delivery/task-contract` 在语义候选 50 条中排第 17，距离 1.3257，第 10 名 cutoff 1.3162，差约 0.0095；属于语义排序问题，不是候选完全没进池。
+- H17 是标签口径问题：目标与 Top1 是同一节点、同一 `memory_id=151` 的两个 active 别名，按节点口径应算 rank 1。
+- 20/20 严格词法结果为空，因此这套 holdout 主要验证“自然语言换说法触发语义兜底”，没有覆盖强词法 + 语义混合时的 RRF 重排。
+- 独立性应表述为“当前库快照上的新问法独立验证”，不是完全外部盲测；样本量 20，单条即 5 个百分点。
+
+### 8 个任务的 token 对照（独立副本，估算口径）
+
+测量方法：`system_views._estimate_context_tokens`（UTF-8 字节 / 3 估算），不是供应商 tokenizer 或账单值。
+
+- 朴素做法：先取 L0 候选列表，再把 Top10 全部 `read_memory` 全文。
+- 渐进做法：L0 只取元数据；L1 用默认预算摘要；L2 只读必要行段；L3 只对最终目标读全文；boot 只用摘要注入。
+
+| 任务 | 朴素（估算 tokens） | 渐进（估算 tokens） | 节省 |
+|---|---:|---:|---:|
+| L0 纯定位 | 12,215 | 1,333 | 89.09% |
+| L1 摘要判断 | 12,215 | 2,449 | 79.95% |
+| L2 局部证据 | 10,046 | 2,625 | 73.87% |
+| L3 全文证据 | 11,943 | 3,074 | 74.26% |
+| 语义兜底换说法 | 12,216 | 2,451 | 79.94% |
+| boot 摘要注入 | 1,806 | 730 | 59.58% |
+
+- L0 输出预算行 `Summary budget: 0/0`；L1/L2/L3/语义兜底均为 `1200/1200`，没有超预算。
+- `include_snippets=true` 是显式 opt-in，片段不计入摘要预算；默认关闭时不会产生片段开销。
+- `include_partial=true` 也是显式 opt-in；默认 `false` 时弱 PARTIAL 候选不给摘要。
+- boot 的 730 tokens 是本次完整输出的估算值；`boot_summary_token_budget` 只约束其中摘要文本，不是整个 boot 的硬上限。
+
+### 复跑命令
+
+```powershell
+cmd /c scripts\run-tests.bat -q
+cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_blind_eval.py --gate
+cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
+```
+
+本轮复跑结果：`317 passed`；离线 40 条 `GATE PASS recall_at_10=0.975 mrr=0.8833`；隔离 E2E 40 条 `GATE PASS recall_at_10=0.95 mrr=0.8365`。
+
+### 预算边界（必须说清楚）
+
+`token_budget` 当前约束的是**摘要正文**，不是整包 MCP 响应。独立审计实测：
+
+- 默认路径省 token 有效：7 个代表性任务省 54.51%–90.95%；全库 71 个当前 URI 的摘要口径省 71.81%。
+- 摘要预算在 `search_memory`、`read_memory(detail="summary")`、`system://boot`、`semantic_search_memory` 四个入口都生效，`used <= budget`。
+- `include_snippets=true` 的正文片段、别名行、boot 的 recent 元数据、semantic 候选的距离/domain/lifecycle/ID 等固定元数据，不计入摘要预算；显式 `token_budget=0` 时仍有 L0 元数据底（约 485–714 tokens 视入口而定）。
+- `read_memory(start_line,end_line)` 和 full 读取是显式正文披露路径，没有响应级硬上限；full 读取父节点时还会附带 children 元数据。
+- 结论：**默认按需加载 + 渐进披露 + 摘要预算达标；如果验收标准是“任何一次响应都有硬 token 上限”，还需要下一轮补 snippet/别名计数、可选响应级预算和 range/full 上限。**
+
+### 独立审计门禁
+
+| 门禁 | 结果 |
+|---|---|
+| L0/L1/L2/L3 分层可操作 | PASS |
+| 摘要读取不加载正文/子节点 | PASS |
+| 摘要预算在 search / summary / boot / semantic 四入口生效 | PASS |
+| 缺失摘要不回退正文 | PASS |
+| partial 不绕过摘要预算 | PASS |
+| 默认不返回 snippet | PASS |
+| 完整响应的硬 token 上限 | **未实现（已知边界）** |
+| snippet / alias 计入预算 | **未实现（显式 opt-in 时仍会超出摘要预算）** |
+| full / range 正文有上限 | **未实现（显式正文读取路径）** |
+| 稳定召回 N01/N05/H01 | **仍有漏召回，属下一步 query 改写/语义重排** |
