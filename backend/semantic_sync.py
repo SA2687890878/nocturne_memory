@@ -60,7 +60,7 @@ async def sync_configured_vector_index() -> dict[str, Any]:
     started = time.perf_counter()
     source, documents = load_source_documents()
     settings = config.get("embedding") or {}
-    model = str(settings.get("model") or "nvidia/nemotron-3-embed-1b")
+    model = str(settings.get("model") or "nvidia/nemotron-3.5-embed-1b")
     target = source.with_name("work-memory-vectors.db")
     async def embed(texts: list[str]):
         return await embed_texts(texts, input_type=str(settings.get("document_input_type") or "passage"))

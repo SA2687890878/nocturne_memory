@@ -66,7 +66,7 @@ DEFAULTS: dict[str, Any] = {
         "enabled": False,
         "provider": "nvidia",
         "base_url": "https://integrate.api.nvidia.com/v1/embeddings",
-        "model": "nvidia/nemotron-3-embed-1b",
+        "model": "nvidia/nemotron-3.5-embed-1b",
         "api_key": "",
         "query_input_type": "query",
         "document_input_type": "passage",

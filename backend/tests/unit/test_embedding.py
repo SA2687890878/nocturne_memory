@@ -36,7 +36,7 @@ class FakeAsyncClient:
 async def test_embed_texts_reads_key_from_config_and_sends_nvidia_payload(monkeypatch):
     monkeypatch.setattr(embedding.config, "get", lambda key: {
         "base_url": "https://example.invalid/v1/embeddings",
-        "model": "nvidia/nemotron-3-embed-1b",
+        "model": "nvidia/nemotron-3.5-embed-1b",
         "api_key": "test-secret",
         "timeout_seconds": 17,
     } if key == "embedding" else None)
@@ -51,7 +51,7 @@ async def test_embed_texts_reads_key_from_config_and_sends_nvidia_payload(monkey
     assert vectors == [[0.1, 0.2], [0.3, 0.4]]
     request = FakeAsyncClient.last_request
     assert request["headers"]["Authorization"] == "Bearer test-secret"
-    assert request["json"]["model"] == "nvidia/nemotron-3-embed-1b"
+    assert request["json"]["model"] == "nvidia/nemotron-3.5-embed-1b"
     assert request["json"]["input_type"] == "query"
     assert request["json"]["input"] == ["query one", "query two"]
 

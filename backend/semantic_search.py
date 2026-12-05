@@ -42,7 +42,7 @@ async def search_semantic_memories(
     settings = config.get("embedding") or {}
     if not settings.get("api_key"):
         raise RuntimeError("semantic search is not configured: embedding API key is missing")
-    model_name = str(settings.get("model") or "nvidia/nemotron-3-embed-1b")
+    model_name = str(settings.get("model") or "nvidia/nemotron-3.5-embed-1b")
     index_path = vector_index_path()
     if not index_path.is_file():
         raise RuntimeError("semantic index is not initialized; run the Nocturne vector sync first")
