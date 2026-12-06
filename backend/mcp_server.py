@@ -687,6 +687,11 @@ async def update_memory(
         if notices:
             message += "\n\n" + "\n\n".join(notices)
         if content is not None:
+            # A body edit starts a new version; its summary is not carried over.
+            message += (
+                f"\n\nNote: this edit created Memory ID {result['new_memory_id']} without a summary. "
+                "Write one with update_memory_summary if this memory should stay summary-readable."
+            )
             message += _vector_sync_notice()
         return message
 

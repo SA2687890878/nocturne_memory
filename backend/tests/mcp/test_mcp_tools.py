@@ -162,7 +162,7 @@ async def test_mcp_tool_flow_covers_crud_alias_triggers_and_search(mcp_module, g
     removed_alias = await graph_service.get_memory_by_path("salem_alias", "project")
 
     assert "Success: Memory created" in created
-    assert "Success: Memory at 'core://salem_note' updated" == updated
+    assert "Success: Memory at 'core://salem_note' updated" in updated
     assert "Added: Salem" in triggers
     assert "core://salem_note" in search
     assert "Success: Alias 'project://salem_alias'" in alias
@@ -492,6 +492,24 @@ async def test_update_memory_append_preserves_content_verbatim(
     assert "SYSTEM NOTICE" not in result
     memory = await graph_service.get_memory_by_path("append_verbatim", "core")
     assert memory["content"] == "Base content\\n\\nCode: foo\\n\\nbar"
+
+
+async def test_update_memory_body_edit_reports_unsummarized_version(mcp_module, graph_service):
+    created = await graph_service.create_memory(
+        parent_path="", content="Base content", priority=1, title="edit_summary_hint",
+    )
+    await graph_service.update_memory_summary(created["rows_after"]["memories"][0]["id"], "Old summary.")
+
+    result = await mcp_module.update_memory("core://edit_summary_hint", append=" More.")
+
+    current = await graph_service.get_memory_by_path("edit_summary_hint", "core")
+    assert f"Memory ID {current['id']}" in result
+    assert "update_memory_summary" in result
+    assert "Summary [MISSING]" in await mcp_module.read_memory("core://edit_summary_hint", detail="summary")
+
+    metadata_only = await mcp_module.update_memory("core://edit_summary_hint", priority=3)
+    assert "Success" in metadata_only
+    assert "update_memory_summary" not in metadata_only
 
 
 # =============================================================================

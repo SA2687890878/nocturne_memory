@@ -45,10 +45,13 @@ async def fetch_and_format_memory(
         # Access analytics are secondary: a logging failure must never block
         # delivery of the requested memory body.
         try:
+            # Range reads get their own context so cheap-path usage stays measurable.
             await graph.log_access(
                 memory["node_uuid"],
                 namespace=get_namespace(),
-                context="mcp_read"
+                context="mcp_read_range"
+                if start_line is not None or end_line is not None
+                else "mcp_read"
             )
         except Exception as exc:
             logger.warning("Unable to record access for %s; continuing memory read: %s", uri, exc)
@@ -245,6 +248,14 @@ async def fetch_and_format_summary(uri: str) -> str:
     )
     if not memory:
         raise ValueError(t("system.uri_not_found").format(uri=uri))
+    if memory.get("node_uuid"):
+        # Summary reads count as access too; without this the cheap path is invisible in usage data.
+        try:
+            await get_graph_service().log_access(
+                memory["node_uuid"], namespace=get_namespace(), context="mcp_summary"
+            )
+        except Exception as exc:
+            logger.warning("Unable to record summary access for %s; continuing summary read: %s", uri, exc)
     configured = _cfg.get("search_summary_token_budget")
     try:
         budget = 1200 if configured is None else max(0, min(20000, int(configured)))

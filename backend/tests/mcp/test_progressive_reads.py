@@ -99,6 +99,22 @@ async def test_range_end_is_clamped_and_full_read_remains_verbatim(mcp_module, g
     assert "Partial body read" not in full
 
 
+async def test_summary_and_range_reads_are_logged_as_distinct_contexts(
+    mcp_module, graph_service, monkeypatch,
+):
+    contexts = []
+
+    async def spy(node_uuid, namespace, context=None):
+        contexts.append(context)
+
+    await _seed(graph_service)
+    monkeypatch.setattr(graph_service, "log_access", spy)
+    await mcp_module.read_memory("core://progressive_probe", detail="summary")
+    await mcp_module.read_memory("core://progressive_probe", start_line=2, end_line=3)
+    await mcp_module.read_memory("core://progressive_probe")
+    assert contexts == ["mcp_summary", "mcp_read_range", "mcp_read"]
+
+
 @pytest.mark.parametrize("options", [
     {"detail": "unknown"}, {"start_line": 0}, {"start_line": True},
     {"start_line": 1.5}, {"start_line": 3, "end_line": 2},
