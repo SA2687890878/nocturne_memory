@@ -4,6 +4,9 @@ import pytest
 
 from hybrid_search import (
     RRF_K,
+    SEMANTIC_MAX_DISTANCE,
+    _is_reliable_semantic,
+    _rrf_order,
     search_with_semantic_fallback,
     should_try_semantic,
 )
@@ -107,8 +110,94 @@ async def test_semantic_candidates_are_fused_with_provenance(monkeypatch):
     by_uri = {item["uri"]: item for item in results}
     assert by_uri["core://shared"]["match_type"] == "strict"
     assert by_uri["core://semantic"]["match_type"] == "semantic"
-    # RRF: 词法第 1 名与语义第 1 名同分，按 URI 稳定排序，词法命中保留原对象。
+    # RRF: 词法第 1 名与语义第 1 名同分时，词法通道优先。
     assert len(results) == 2
+    assert results[0]["uri"] == "core://shared"
+
+
+def test_semantic_gate_boundary():
+    assert _is_reliable_semantic({"distance": SEMANTIC_MAX_DISTANCE}) is True
+    assert _is_reliable_semantic({"distance": SEMANTIC_MAX_DISTANCE + 0.001}) is False
+    assert _is_reliable_semantic({}) is False
+
+
+@pytest.mark.asyncio
+async def test_far_semantic_candidates_are_dropped(monkeypatch):
+    monkeypatch.setattr(
+        "hybrid_search.search_semantic_memories",
+        AsyncMock(return_value=[
+            semantic_item("core://near", 1.10),
+            semantic_item("core://far", 1.40),
+        ]),
+    )
+    indexer = StubIndexer([lexical_item("core://lexical")])
+
+    results, lane = await search_with_semantic_fallback(
+        indexer,
+        "query",
+        limit=10,
+        domain=None,
+        namespace="",
+        include_obsolete=False,
+        include_partial=False,
+        include_snippets=False,
+        semantic_enabled=True,
+    )
+
+    assert lane == "lexical+semantic"
+    assert [item["uri"] for item in results] == ["core://lexical", "core://near"]
+
+
+@pytest.mark.asyncio
+async def test_all_far_semantic_candidates_fall_back_to_lexical(monkeypatch):
+    monkeypatch.setattr(
+        "hybrid_search.search_semantic_memories",
+        AsyncMock(return_value=[semantic_item("core://far", 1.40)]),
+    )
+    indexer = StubIndexer([lexical_item("core://only")])
+
+    results, lane = await search_with_semantic_fallback(
+        indexer,
+        "query",
+        limit=10,
+        domain=None,
+        namespace="",
+        include_obsolete=False,
+        include_partial=False,
+        include_snippets=False,
+        semantic_enabled=True,
+    )
+
+    assert lane == "lexical(semantic-gated)"
+    assert [item["uri"] for item in results] == ["core://only"]
+
+
+def test_rrf_tie_keeps_lexical_lane_first():
+    assert _rrf_order([["core://z"], ["core://a"]], 2) == ["core://z", "core://a"]
+
+
+@pytest.mark.asyncio
+async def test_semantic_lane_is_not_claimed_when_it_adds_nothing(monkeypatch):
+    monkeypatch.setattr(
+        "hybrid_search.search_semantic_memories",
+        AsyncMock(return_value=[semantic_item("core://same")]),
+    )
+    indexer = StubIndexer([lexical_item("core://same")])
+
+    results, lane = await search_with_semantic_fallback(
+        indexer,
+        "query",
+        limit=10,
+        domain=None,
+        namespace="",
+        include_obsolete=False,
+        include_partial=False,
+        include_snippets=False,
+        semantic_enabled=True,
+    )
+
+    assert lane == "lexical(semantic-no-new)"
+    assert [item["uri"] for item in results] == ["core://same"]
 
 
 @pytest.mark.asyncio

@@ -816,7 +816,7 @@ async def test_search_memory_budgets_snippets_even_when_explicitly_enabled(
 
     assert "Body snippet [OMITTED]" in result
     assert "SNIPPET_BUDGET_SENTINEL" not in result.split("Body snippet", 1)[-1]
-    assert "0/0 estimated tokens (summary/snippet/alias)" in result
+    assert "0/0 estimated tokens (summary/snippet/alias disclosure)" in result
 
 
 async def test_search_memory_budgets_alias_lines_by_default(mcp_module, graph_service):
@@ -837,8 +837,10 @@ async def test_search_memory_budgets_alias_lines_by_default(mcp_module, graph_se
     result = await mcp_module.search_memory("ALIAS_BUDGET_BODY_SENTINEL", token_budget=0)
 
     assert "core://alias_budget_primary" in result
-    assert "Alias [OMITTED]" in result
-    assert "0/0 estimated tokens (summary/snippet/alias)" in result
+    assert "core://alias_budget_secondary" in result
+    assert "Alias [OMITTED]" not in result
+    assert "Alias budget disclosure sentinel" not in result
+    assert "0/0 estimated tokens (summary/snippet/alias disclosure)" in result
 
 
 async def test_range_read_caps_lines_and_returns_continuation(mcp_module, graph_service):
@@ -953,3 +955,55 @@ async def test_search_memory_respects_embedding_master_switch(mcp_module, monkey
     monkeypatch.setattr(mcp_module._cfg, "get", make_get(True))
     await mcp_module.search_memory("any weak query")
     assert captured["semantic_enabled"] is True
+
+
+async def test_search_memory_zero_budget_skips_semantic(mcp_module, monkeypatch):
+    captured = {}
+
+    async def fake_fallback(search, query, **kwargs):
+        captured["semantic_enabled"] = kwargs.get("semantic_enabled")
+        return [], "lexical"
+
+    monkeypatch.setattr(mcp_module, "search_with_semantic_fallback", fake_fallback)
+    original_get = mcp_module._cfg.get
+
+    def _get(key):
+        if key == "embedding":
+            return {"enabled": True, "api_key": "k"}
+        if key == "search_semantic_fallback":
+            return True
+        return original_get(key)
+
+    monkeypatch.setattr(mcp_module._cfg, "get", _get)
+    result = await mcp_module.search_memory("any weak query", token_budget=0)
+
+    assert captured["semantic_enabled"] is False
+    assert "recall: lexical" in result
+
+
+async def test_search_memory_rejects_invalid_limit(mcp_module):
+    assert (await mcp_module.search_memory("query", limit=0)).startswith("Error: limit")
+    assert (await mcp_module.search_memory("query", limit=51)).startswith("Error: limit")
+
+
+async def test_semantic_search_memory_rejects_invalid_limit(mcp_module):
+    assert (await mcp_module.semantic_search_memory("query", limit=0)).startswith("Error: limit")
+    assert (await mcp_module.semantic_search_memory("query", limit=51)).startswith("Error: limit")
+
+
+def test_vector_sync_notice_respects_master_switch(mcp_module, monkeypatch):
+    original_get = mcp_module._cfg.get
+
+    def _get(key):
+        if key == "embedding":
+            return {"enabled": True}
+        return original_get(key)
+
+    monkeypatch.setattr(mcp_module._cfg, "get", _get)
+    assert "sync_semantic_index" in mcp_module._vector_sync_notice()
+
+    monkeypatch.setattr(
+        mcp_module._cfg, "get",
+        lambda key: {"enabled": False} if key == "embedding" else original_get(key),
+    )
+    assert mcp_module._vector_sync_notice() == ""

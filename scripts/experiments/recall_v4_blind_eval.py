@@ -1,9 +1,10 @@
 """Frozen 40-case blind evaluation for Nocturne recall v4.
 
-Compares the current default lexical search (strict + curated aliases, no
-partial fallback), vector-only search over the isolated sqlite-vec index,
-and an RRF hybrid. The production memory database is opened read-only; every
-output goes to .tmp only. No production search configuration is modified.
+Read-only mirror of the production default search over a frozen baseline.
+It uses the configured memory database and its current vector index, both
+opened read-only, and applies the same semantic distance gate. The isolated
+end-to-end script (recall_v4_e2e_eval.py) remains the authoritative gate
+because it exercises the real search functions on a database snapshot.
 
 Run from the repository root:
   .venv\\Scripts\\python.exe scripts\\experiments\\recall_v4_blind_eval.py
@@ -16,10 +17,19 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE_DB = Path(r"E:\myPrivateSpace\记忆系统数据库\work\work-memory.db")
-VECTOR_INDEX = ROOT / ".tmp" / "nvidia_embedding_real_memory_eval.db"
+sys.path.insert(0, str(ROOT / "backend"))
+
+import config  # noqa: E402
+
+_DATABASE_PREFIX = "sqlite+aiosqlite:///"
+_database_url = str(config.get("database_url") or "")
+if not _database_url.startswith(_DATABASE_PREFIX):
+    raise SystemExit("blind eval requires a SQLite database_url")
+SOURCE_DB = Path(unquote(_database_url[len(_DATABASE_PREFIX):]))
+VECTOR_INDEX = SOURCE_DB.with_name("work-memory-vectors.db")
 EMBED_CACHE = ROOT / ".tmp" / "nvidia_embedding_embedding_cache.db"
 OUT_JSON = ROOT / ".tmp" / "recall_v4_blind_eval.json"
 
@@ -29,7 +39,6 @@ BENCHMARKS = [
     "v3.2-second-independent-synthetic-diagnostic.json",
 ]
 
-sys.path.insert(0, str(ROOT / "backend"))
 import sqlite_vec  # noqa: E402
 from db.search import (  # noqa: E402
     MAX_PARTIAL_FALLBACK_RESULTS,
@@ -37,9 +46,9 @@ from db.search import (  # noqa: E402
     SearchIndexer,
     _partial_match_coverage,
 )
-from db.search_terms import expand_query_alternatives  # noqa: E402
+from db.search_terms import expand_query_alternatives, expand_query_for_semantic  # noqa: E402
 from embedding import embed_texts  # noqa: E402
-from hybrid_search import _rrf_order, should_try_semantic  # noqa: E402
+from hybrid_search import SEMANTIC_MAX_DISTANCE, _rrf_order, should_try_semantic  # noqa: E402
 
 RRF_K = 60
 
@@ -120,7 +129,8 @@ async def embed_queries(queries):
     cache = sqlite3.connect(EMBED_CACHE)
     import hashlib
 
-    keys = [hashlib.sha256(("query" + "\0" + q).encode("utf-8")).hexdigest() for q in queries]
+    model = str((config.get("embedding") or {}).get("model") or "")
+    keys = [hashlib.sha256((model + "\0query\0" + q).encode("utf-8")).hexdigest() for q in queries]
     found = {}
     for key in set(keys):
         row = cache.execute("SELECT vector_json FROM embeddings WHERE cache_key=?", (key,)).fetchone()
@@ -146,16 +156,19 @@ async def embed_queries(queries):
 def vector_rank(index, vector, limit=10):
     # 与生产 semantic_search 一样按 memory_id 去重，避免同一节点的别名路径重复占位。
     rows = index.execute(
-        "SELECT m.uri, m.memory_id FROM memory_vectors v JOIN memory_meta m ON m.rowid = v.rowid "
+        "SELECT m.uri, m.memory_id, v.distance "
+        "FROM memory_vectors v JOIN memory_meta m ON m.rowid = v.rowid "
         "WHERE v.embedding MATCH ? AND k=? ORDER BY v.distance",
         (sqlite_vec.serialize_float32(vector), max(limit * 3, 20)),
     ).fetchall()
     seen = set()
     ranked = []
-    for uri, memory_id in rows:
+    for uri, memory_id, distance in rows:
         if memory_id in seen:
             continue
         seen.add(memory_id)
+        if distance > SEMANTIC_MAX_DISTANCE:
+            continue
         ranked.append(uri)
         if len(ranked) >= limit:
             break
@@ -195,10 +208,14 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
             cases.append({**case, "benchmark": name})
 
     queries = [case["query"] for case in cases]
-    query_vectors = await embed_queries(queries)
+    query_vectors = await embed_queries([expand_query_for_semantic(q) for q in queries])
 
-    fts_con = sqlite3.connect(f"file:{SOURCE_DB.as_posix()}?mode=ro", uri=True)
-    vector_con = sqlite3.connect(VECTOR_INDEX)
+    fts_con = sqlite3.connect(
+        f"file:{SOURCE_DB.as_posix()}?mode=ro&immutable=1", uri=True
+    )
+    vector_con = sqlite3.connect(
+        f"file:{VECTOR_INDEX.as_posix()}?mode=ro&immutable=1", uri=True
+    )
     vector_con.enable_load_extension(True)
     sqlite_vec.load(vector_con)
 
@@ -221,19 +238,34 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
     hybrid = {case["id"]: rrf([lexical[case["id"]], vector[case["id"]]]) for case in cases}
     vector_only = {case["id"]: vector[case["id"]] for case in cases}
     v4_default = {}
+    v4_lane = {}
     triggered = 0
     for case in cases:
         case_id = case["id"]
+        lexical_uris = lexical[case_id]
         if should_try_semantic(lexical_rows[case_id], 10):
             triggered += 1
-            v4_default[case_id] = _rrf_order([lexical[case_id], vector[case_id]], 10)
+            semantic_uris = vector[case_id]
+            if not semantic_uris:
+                v4_default[case_id] = lexical_uris[:10]
+                v4_lane[case_id] = "lexical(semantic-gated)"
+                continue
+            fused = _rrf_order([lexical_uris, semantic_uris], 10)
+            v4_default[case_id] = fused
+            v4_lane[case_id] = (
+                "lexical+semantic"
+                if any(uri not in set(lexical_uris) for uri in fused)
+                else "lexical(semantic-no-new)"
+            )
         else:
-            v4_default[case_id] = lexical[case_id][:10]
+            v4_default[case_id] = lexical_uris[:10]
+            v4_lane[case_id] = "lexical"
 
     report = {
         "benchmarks": BENCHMARKS,
         "case_count": len(cases),
         "rrf_k": RRF_K,
+        "semantic_max_distance": SEMANTIC_MAX_DISTANCE,
         "lexical_default": {"metrics": metrics(cases, lexical)},
         "vector_only": {"metrics": metrics(cases, vector_only)},
         "hybrid_rrf": {"metrics": metrics(cases, hybrid)},
@@ -258,6 +290,7 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
                 if case["expected_uri"] in hybrid[case["id"]] else None,
                 "v4_rank": (v4_default[case["id"]].index(case["expected_uri"]) + 1)
                 if case["expected_uri"] in v4_default[case["id"]] else None,
+                "v4_lane": v4_lane[case["id"]],
             }
             for case in cases
         ],

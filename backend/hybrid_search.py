@@ -17,6 +17,11 @@ from semantic_search import search_semantic_memories
 # RRF 常数沿用社区常用值 60（mem0/Graphiti/Elastic 实践一致）。
 RRF_K = 60
 
+# 2026-12-06 用 nvidia/nemotron-3.5-embed-1b 在正式索引上标定：40 条正向目标
+# 距离 0.980–1.300，20 条负向最近距离 1.277–1.358。取 1.27 可保留 39/40 正向、
+# 拒绝 20/20 负向。换模型或距离度量后必须重新标定。
+SEMANTIC_MAX_DISTANCE = 1.27
+
 
 # 这些错误来自配置或索引状态，重试没有意义；其余错误按瞬时故障重试一次。
 _PERMANENT_ERROR_HINTS = (
@@ -33,13 +38,24 @@ def _is_permanent_error(exc: Exception) -> bool:
     return any(hint in message for hint in _PERMANENT_ERROR_HINTS)
 
 
+def _is_reliable_semantic(candidate: dict[str, Any]) -> bool:
+    distance = candidate.get("distance")
+    return isinstance(distance, (int, float)) and distance <= SEMANTIC_MAX_DISTANCE
+
+
 def _rrf_order(rankings: list[list[str]], limit: int) -> list[str]:
     scores: dict[str, float] = {}
-    for ranking in rankings:
+    first_seen: dict[str, tuple[int, int]] = {}
+    for lane, ranking in enumerate(rankings):
         for rank, uri in enumerate(ranking, 1):
             scores[uri] = scores.get(uri, 0.0) + 1.0 / (RRF_K + rank)
+            first_seen.setdefault(uri, (lane, rank))
     return [
-        uri for uri, _ in sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
+        uri
+        for uri, _ in sorted(
+            scores.items(),
+            key=lambda item: (-item[1], first_seen[item[0]][0], first_seen[item[0]][1], item[0]),
+        )[:limit]
     ]
 
 
@@ -87,7 +103,8 @@ async def search_with_semantic_fallback(
     """执行默认搜索；词法偏弱时补语义候选并融合。
 
     返回 (结果列表, 召回通道说明)。第二个值是 "lexical"、
-    "lexical+semantic" 或 "lexical(semantic-unavailable)"，便于诊断。
+    "lexical+semantic"、"lexical(semantic-no-new)"、
+    "lexical(semantic-unavailable)" 或 "lexical(semantic-gated)"，便于诊断。
     """
     lexical = await search_indexer.search(
         query,
@@ -120,6 +137,10 @@ async def search_with_semantic_fallback(
     if not semantic:
         return lexical, "lexical"
 
+    semantic = [candidate for candidate in semantic if _is_reliable_semantic(candidate)]
+    if not semantic:
+        return lexical, "lexical(semantic-gated)"
+
     lexical_by_uri = {item["uri"]: item for item in lexical if item.get("uri")}
     semantic_by_uri = {item["uri"]: item for item in semantic if item.get("uri")}
     fused_uris = _rrf_order(
@@ -132,4 +153,6 @@ async def search_with_semantic_fallback(
             fused.append(lexical_by_uri[uri])
         elif uri in semantic_by_uri:
             fused.append(_semantic_item(semantic_by_uri[uri]))
-    return fused[:limit], "lexical+semantic"
+    # 语义通道只有真正新增 URI 时才算贡献，否则不要虚报 "lexical+semantic"。
+    semantic_added = any(uri not in lexical_by_uri for uri in fused_uris[:limit])
+    return fused[:limit], "lexical+semantic" if semantic_added else "lexical(semantic-no-new)"

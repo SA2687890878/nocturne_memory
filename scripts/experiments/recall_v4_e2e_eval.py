@@ -23,6 +23,7 @@ SOURCE_DB = Path(r"E:\myPrivateSpace\记忆系统数据库\work\work-memory.db")
 E2E_DIR = ROOT / ".tmp" / "e2e"
 COPY_DB = E2E_DIR / "work-memory.db"
 OUT_JSON = ROOT / ".tmp" / "recall_v4_e2e_eval.json"
+NEG_PATH = ROOT / "docs" / "project" / "nvidia-embedding-negative-query-diagnostic.json"
 
 BENCHMARKS = [
     "v3.2-independent-evaluation.json",
@@ -33,9 +34,16 @@ BENCHMARKS = [
 
 def copy_database() -> None:
     E2E_DIR.mkdir(parents=True, exist_ok=True)
+    wal = SOURCE_DB.with_name(SOURCE_DB.name + "-wal")
+    if wal.exists() and wal.stat().st_size:
+        raise SystemExit("source database has a non-empty WAL; checkpoint it and rerun")
     if COPY_DB.exists():
         COPY_DB.unlink()
-    source = sqlite3.connect(f"file:{SOURCE_DB.as_posix()}?mode=ro", uri=True)
+    # shortcut: immutable read avoids journal files beside the live database;
+    # revisit if the production database starts keeping a non-empty WAL.
+    source = sqlite3.connect(
+        f"file:{SOURCE_DB.as_posix()}?mode=ro&immutable=1", uri=True
+    )
     target = sqlite3.connect(COPY_DB)
     try:
         source.backup(target)
@@ -93,12 +101,11 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
             cases.append({**case, "benchmark": name})
 
     indexer = get_search_indexer()
-    rankings = {}
-    lanes = {}
-    for case in cases:
-        results, lane = await search_with_semantic_fallback(
+
+    async def run_query(query):
+        return await search_with_semantic_fallback(
             indexer,
-            case["query"],
+            query,
             limit=10,
             domain=None,
             namespace=get_namespace(),
@@ -107,10 +114,30 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
             include_snippets=False,
             semantic_enabled=bool(config.get("search_semantic_fallback")),
         )
+
+    rankings = {}
+    lanes = {}
+    for case in cases:
+        results, lane = await run_query(case["query"])
         rankings[case["id"]] = [item["uri"] for item in results]
         lanes[case["id"]] = lane
+
+    negatives = json.loads(NEG_PATH.read_text(encoding="utf-8"))["cases"]
+    negative_cases = []
+    for case in negatives:
+        results, lane = await run_query(case["query"])
+        negative_cases.append({
+            "id": case["id"],
+            "query": case["query"],
+            "lane": lane,
+            "top10": [item["uri"] for item in results],
+        })
     await close_db()
 
+    semantic_false_accepts = [
+        row for row in negative_cases
+        if row["lane"] in ("lexical+semantic", "lexical(semantic-no-new)")
+    ]
     report = {
         "benchmarks": BENCHMARKS,
         "case_count": len(cases),
@@ -119,6 +146,11 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
                   "inserted", "updated", "unchanged", "deleted")},
         "metrics": metrics(cases, rankings),
         "semantic_lane_cases": sum(1 for lane in lanes.values() if lane == "lexical+semantic"),
+        "negatives": {
+            "count": len(negative_cases),
+            "semantic_false_accept_count": len(semantic_false_accepts),
+            "cases": negative_cases,
+        },
         "cases": [
             {
                 "id": case["id"],
@@ -136,6 +168,8 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
     OUT_JSON.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("E2E", json.dumps(report["metrics"], ensure_ascii=False),
           "semantic_lane_cases", report["semantic_lane_cases"])
+    print("NEGATIVES", len(negative_cases), "semantic_false_accept",
+          len(semantic_false_accepts))
     for row in report["cases"]:
         print(f"{row['id']:>3} rank={str(row['rank']):>4} lane={row['lane']:<28} {row['query']}")
     if gate:
@@ -146,12 +180,17 @@ async def main(gate: bool = False, min_recall: float = 0.90, min_mrr: float = 0.
             )
         if report["metrics"]["mrr"] < min_mrr:
             failures.append(f"mrr {report['metrics']['mrr']} < {min_mrr}")
+        if semantic_false_accepts:
+            failures.append(
+                f"{len(semantic_false_accepts)} OOD negative queries admitted semantic candidates"
+            )
         if failures:
             print("GATE FAIL: " + "; ".join(failures))
             sys.exit(1)
         print(
             f"GATE PASS: recall_at_10={report['metrics']['recall_at_10']} "
-            f"mrr={report['metrics']['mrr']} (thresholds {min_recall}/{min_mrr})"
+            f"mrr={report['metrics']['mrr']} "
+            f"negatives={len(negative_cases)} (thresholds {min_recall}/{min_mrr})"
         )
 
 

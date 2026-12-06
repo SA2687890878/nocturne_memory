@@ -114,7 +114,7 @@ cmd /c scripts\run-tests.bat -q
 - 20/20 严格词法结果为空，因此这套 holdout 主要验证“自然语言换说法触发语义兜底”，没有覆盖强词法 + 语义混合时的 RRF 重排。
 - 独立性应表述为“当前库快照上的新问法独立验证”，不是完全外部盲测；样本量 20，单条即 5 个百分点。
 
-### 8 个任务的 token 对照（独立副本，估算口径）
+### 6 个任务的 token 对照（独立副本，估算口径）
 
 测量方法：`system_views._estimate_context_tokens`（UTF-8 字节 / 3 估算），不是供应商 tokenizer 或账单值。
 
@@ -145,11 +145,13 @@ cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
 
 本轮复跑结果：加固前 `317 passed`；加固后 `325 passed`；离线 40 条 `GATE PASS recall_at_10=0.975 mrr=0.8833`；隔离 E2E 40 条 `GATE PASS recall_at_10=1.0 mrr=0.8865`。
 
+2026-12-06 加 1.27 语义距离门禁后复跑：`335 passed`；隔离 E2E `recall_at_10=0.975 mrr=0.874`，20 条 OOD 负向查询 0 条语义误放行；离线镜像 `recall_at_10=0.975 mrr=0.8615`。上句的 `1.0/0.8865` 是门禁前数字。
+
 ### 预算边界（必须说清楚）
 
 `token_budget` 当前约束的是**摘要正文**，不是整包 MCP 响应。独立审计实测：
 
-- 默认路径省 token 有效：7 个代表性任务省 54.51%–90.95%；全库 71 个当前 URI 的摘要口径省 71.81%。
+- 默认路径省 token 有效：本表 6 个任务省 59.58%–89.09%；独立审计的 7 个代表性任务省 54.51%–90.95%；全库 71 个当前 URI 的摘要口径省 71.81%。
 - 摘要预算在 `search_memory`、`read_memory(detail="summary")`、`system://boot`、`semantic_search_memory` 四个入口都生效，`used <= budget`。
 - 加固后 `include_snippets=true` 的正文片段和别名行与摘要共用同一预算；超预算显式 `OMITTED/TRUNCATED`，不再悄悄增加。显式 `token_budget=0` 时仍有 L0 元数据底（约 485–714 tokens 视入口而定）；元数据（URI/优先级/disclosure/距离/生命周期/ID）仍在预算外。
 - `read_memory(start_line,end_line)` 默认最多 200 行，超限给出续读入口；full 读取父节点的 children 默认最多 10 条，并标注 `showing 10/15`。两项都可用 `read_range_max_lines` / `read_full_max_children` 调整，0 表示不限制。
@@ -169,7 +171,7 @@ cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
 | 完整响应的硬 token 上限 | 部分实现：summary/snippet/alias 共用预算；元数据仍在预算外 |
 | snippet / alias 计入预算 | PASS（超预算显式省略/截断） |
 | full / range 正文有上限 | PASS（range 默认 200 行；children 默认 10 条） |
-| 稳定召回 N01/N05/H01 | PASS（加固后 40 条 E2E recall@10=1.0；H01 rank 1；H17 为同节点别名） |
+| 稳定召回 N01/N05/H01 | PASS（加门禁后 40 条 E2E recall@10=0.975；N01/N05 rank 1；H17 为同节点别名） |
 
 ## 真实工作记忆库验证（2026-12-06，只读副本）
 
@@ -180,7 +182,7 @@ cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
 | 口径 | recall@1 | recall@3 | recall@5 | recall@10 | MRR | 漏召回 |
 |---|---:|---:|---:|---:|---:|---:|
 | **只开词法（embedding 关，=当前生产默认）** | 0.075 | 0.125 | 0.125 | 0.125 | 0.100 | 35/40 |
-| **开语义兜底（embedding 开）** | 0.800 | 0.975 | 0.975 | 1.000 | 0.8865 | 0/40 |
+| **开语义兜底（embedding 开，1.27 门禁前）** | 0.800 | 0.975 | 0.975 | 1.000 | 0.8865 | 0/40 |
 
 - 开语义时 38/40 走 `lexical+semantic` 融合；40 条全进前 10，N01/N05 均回到 rank 1，仅 S16 排第 8。
 - 结论：**语义兜底是"稳定召回"的刚需**。当前生产 `embedding.enabled=false`，若不开则这类换说法查询大面积 0 结果（见下）。

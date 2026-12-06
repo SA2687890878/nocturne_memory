@@ -273,6 +273,17 @@ def _record_rows(
     store.record_many(before_state, after_state)
 
 
+def _vector_sync_notice() -> str:
+    """写入后提示：独立向量索引不会自动更新。"""
+    embedding = _cfg.get("embedding")
+    if not (isinstance(embedding, dict) and embedding.get("enabled")):
+        return ""
+    return (
+        "\n\nNote: the semantic vector index is not updated automatically; "
+        "run sync_semantic_index if semantic recall must include this change."
+    )
+
+
 def write_tool():
     """Conditionally register mutating tools for public read-only deployments."""
 
@@ -473,7 +484,7 @@ async def create_memory(
             f"If you haven't read it this session, read_memory() it first. "
             f"Then: does this new memory conflict with ANY memory in your current context? "
             f"If yes, use memory-audit-belief-duel skill to resolve it before continuing."
-        )
+        ) + _vector_sync_notice()
 
     except ValueError as e:
         return f"Error: {str(e)}"
@@ -491,7 +502,7 @@ async def update_memory_summary(memory_id: int, summary_content: str) -> str:
         return (
             f"Success: summary for Memory {memory_id} is {result['summary_status']}. "
             f"Updated at: {result.get('summary_updated_at') or 'cleared'}."
-        )
+        ) + _vector_sync_notice()
     except ValueError as e:
         return f"Error: {str(e)}"
     except Exception as e:
@@ -675,6 +686,8 @@ async def update_memory(
         message = f"Success: Memory at '{full_uri}' updated"
         if notices:
             message += "\n\n" + "\n\n".join(notices)
+        if content is not None:
+            message += _vector_sync_notice()
         return message
 
     except ValueError as e:
@@ -710,7 +723,7 @@ async def delete_memory(uri: str) -> str:
         if descendant_count > 0:
             msg += f" (Recursively removed {descendant_count} descendant path(s))"
 
-        return msg
+        return msg + _vector_sync_notice()
 
     except ValueError as e:
         return f"Error: {str(e)}"
@@ -790,7 +803,7 @@ async def add_alias(
             f"If yes, use memory-audit-belief-duel skill to resolve it before continuing."
         )
 
-        return msg
+        return msg + _vector_sync_notice()
 
     except ValueError as e:
         return f"Error: {str(e)}"
@@ -896,10 +909,12 @@ async def search_memory(
     query: str, domain: Optional[str] = None, limit: int = 10, include_obsolete: bool = False,
     include_partial: bool = False, token_budget: Optional[int] = None, include_snippets: bool = False,
 ) -> str:
-    '按路径和关键词全文检索。自然语言问题先压缩为 2-5 个有区分度的关键词/短语，不要直接提交完整问题长句；优先使用记忆标题或正文中的专有术语。默认返回严格匹配与策展短语别名的元数据和摘要，不返回正文片段；当词法结果为空或明显偏少时，会自动补一轮语义候选并融合，语义候选标为 SEMANTIC，仍需核对 URI、标题和主题。首轮保持 include_partial=false、include_snippets=false；此时不会自动返回 OR/PARTIAL 兜底候选。只有首轮无结果或已确认命中词与目标主题直接相关时，才可二次显式开启 include_partial=true。严格命中也只是词法候选，必须核对 URI、标题和主题。除非用户明确要求原文片段，不要开启 include_snippets；已知 URI 或纯定位/列表任务可显式 token_budget=0 获取 L0；判断陌生候选是否相关时保留默认摘要预算获取 L1，不要全局默认 0。摘要足够即停止，正文细节影响结论时才 read_memory(uri)。\n\n参数：query — 搜索词；domain — 可选域过滤；limit — 返回数量，默认 10；include_obsolete — 是否包含 obsolete 记忆，默认 false；include_partial — 是否补充部分匹配，默认 false；token_budget — 摘要预算，默认使用服务端配置；include_snippets — 是否附带正文片段，默认 false。需要纯语义检索时可另行调用 semantic_search_memory。'
+    '按路径和关键词全文检索。自然语言问题先压缩为 2-5 个有区分度的关键词/短语，不要直接提交完整问题长句；优先使用记忆标题或正文中的专有术语。默认返回严格匹配与策展短语别名的元数据和摘要，不返回正文片段；当词法结果为空或明显偏少时，会自动补一轮语义候选并融合，语义候选标为 SEMANTIC，仍需核对 URI、标题和主题；距离过远的语义候选会被丢弃。首轮保持 include_partial=false、include_snippets=false；此时不会自动返回 OR/PARTIAL 兜底候选。只有首轮无结果或已确认命中词与目标主题直接相关时，才可二次显式开启 include_partial=true。严格命中也只是词法候选，必须核对 URI、标题和主题。除非用户明确要求原文片段，不要开启 include_snippets；已知 URI 或纯定位/列表任务可显式 token_budget=0 获取 L0，此时只走词法通道；判断陌生候选是否相关时保留默认摘要预算获取 L1，不要全局默认 0。摘要足够即停止，正文细节影响结论时才 read_memory(uri)。\n\n参数：query — 搜索词；domain — 可选域过滤；limit — 返回数量，1–50，默认 10；include_obsolete — 是否包含 obsolete 记忆，默认 false；include_partial — 是否补充部分匹配，默认 false；token_budget — 摘要预算，默认使用服务端配置；include_snippets — 是否附带正文片段，默认 false。需要纯语义检索时可另行调用 semantic_search_memory。'
     search = get_search_indexer()
 
     try:
+        if limit < 1 or limit > 50:
+            return "Error: limit must be between 1 and 50."
         valid = get_valid_domains()
         if domain is not None and domain not in valid:
             return f"Error: Unknown domain '{domain}'. Valid domains: {', '.join(valid)}"
@@ -933,11 +948,15 @@ async def search_memory(
             include_obsolete=include_obsolete,
             include_partial=include_partial,
             include_snippets=include_snippets,
-            semantic_enabled=bool(_cfg.get("search_semantic_fallback")) and _embedding_enabled,
+            semantic_enabled=(
+                bool(_cfg.get("search_semantic_fallback"))
+                and _embedding_enabled
+                and token_budget > 0
+            ),
         )
         if not results:
             scope = f"in '{domain}'" if domain else "across all domains"
-            return f"No matching memories found {scope}."
+            return f"No matching memories found {scope} (recall: {_recall_lane})."
 
         lines = [f"Found {len(results)} matches for '{query}':", ""]
         used_summary_tokens = 0
@@ -1001,11 +1020,8 @@ async def search_memory(
             elif is_partial_fallback:
                 lines.append("  Expand only after confirming this URI is directly relevant.")
             for alias in item.get("aliases", []):
-                append_budgeted(
-                    f"  Alias: {alias['uri']} (Priority: {alias['priority']})",
-                    "Alias",
-                )
-                if alias.get("disclosure"):
+                lines.append(f"  Alias: {alias['uri']} (Priority: {alias['priority']})")
+                if token_budget > 0 and alias.get("disclosure"):
                     append_budgeted(
                         f"    Disclosure: {alias['disclosure']}",
                         "Alias disclosure",
@@ -1014,8 +1030,9 @@ async def search_memory(
 
         lines.append(
             f"Summary budget: {used_summary_tokens}/{token_budget} estimated tokens "
-            "(summary/snippet/alias)."
+            "(summary/snippet/alias disclosure)."
         )
+        lines.append(f"Recall lane: {_recall_lane}.")
         if not include_snippets:
             lines.append("Body snippets omitted; use include_snippets=true when needed.")
         return "\n".join(lines)
@@ -1029,6 +1046,8 @@ async def semantic_search_memory(
 ) -> str:
     '显式语义检索，可能调用 Embedding API。返回经当前路径、版本和生命周期校验的近邻候选及预算内摘要，不返回正文；距离不代表相关性置信度，摘要足够即停止，确需原文证据再读行段或全文。\n\n参数：query — 自然语言问题；domain — 可选域；limit — 1–50，默认 10；token_budget — 摘要估算预算，默认 1200，0 仅元数据。'
     try:
+        if limit < 1 or limit > 50:
+            return "Error: limit must be between 1 and 50."
         if domain is not None and domain not in get_valid_domains():
             return f"Error: Unknown domain '{domain}'. Valid domains: {', '.join(get_valid_domains())}"
         if token_budget is None:
@@ -1047,6 +1066,7 @@ async def semantic_search_memory(
         lines = [
             f"Semantic candidates for: {query}",
             "These are nearest-neighbor candidates, not verified relevance judgments.",
+            "Lower distance is nearer, not a confidence score.",
             "Current path/version/lifecycle checked; summary-only edits may still require vector resync.",
             "Use the summaries to assess relevance; read body evidence only if needed.",
             "",
@@ -1055,7 +1075,7 @@ async def semantic_search_memory(
         for rank, item in enumerate(results, 1):
             lines.append(
                 f"{rank}. {item['uri']}\n"
-                f"   Candidate distance: {item['distance']:.6f} (lower is nearer; not a confidence score)\n"
+                f"   Distance: {item['distance']:.6f}\n"
                 f"   Domain: {item.get('domain') or '(none)'} | Lifecycle: {item.get('lifecycle_status') or 'unspecified'}"
             )
             lines.append(f"   Memory ID: {item['memory_id']}")
