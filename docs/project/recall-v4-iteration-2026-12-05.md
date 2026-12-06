@@ -170,3 +170,39 @@ cmd /c .venv\Scripts\python.exe scripts\experiments\recall_v4_e2e_eval.py --gate
 | snippet / alias 计入预算 | PASS（超预算显式省略/截断） |
 | full / range 正文有上限 | PASS（range 默认 200 行；children 默认 10 条） |
 | 稳定召回 N01/N05/H01 | PASS（加固后 40 条 E2E recall@10=1.0；H01 rank 1；H17 为同节点别名） |
+
+## 真实工作记忆库验证（2026-12-06，只读副本）
+
+用正式库 `E:\myPrivateSpace\记忆系统数据库\work\work-memory.db`（74 节点 / 192 版本）与现有向量索引 `work-memory-vectors.db`（model=nvidia/nemotron-3.5-embed-1b，2048 维，format v2，74 节点）的只读副本在 `.tmp/validate-work` 上验证，正式库/索引零写入（mtime 保持 12-05 23:23 / 12-05 09:44）。
+
+### 40 条带标注基准（隔离副本 + 现有正式索引，未重建）
+
+| 口径 | recall@1 | recall@3 | recall@5 | recall@10 | MRR | 漏召回 |
+|---|---:|---:|---:|---:|---:|---:|
+| **只开词法（embedding 关，=当前生产默认）** | 0.075 | 0.125 | 0.125 | 0.125 | 0.100 | 35/40 |
+| **开语义兜底（embedding 开）** | 0.800 | 0.975 | 0.975 | 1.000 | 0.8865 | 0/40 |
+
+- 开语义时 38/40 走 `lexical+semantic` 融合；40 条全进前 10，N01/N05 均回到 rank 1，仅 S16 排第 8。
+- 结论：**语义兜底是"稳定召回"的刚需**。当前生产 `embedding.enabled=false`，若不开则这类换说法查询大面积 0 结果（见下）。
+
+### 真实自然语言查询（limit=5）
+
+| 查询 | embedding 关（当前生产） | embedding 开 |
+|---|---|---|
+| 接着上次没完成的编码工作，从哪里恢复上下文 | 0 结果 | top1 = `core://agent/delivery/task-contract` |
+| jenkins 流水线怎么配 | 0 结果 | top1 = `.../pcs-webbackend-ql-jenkins-iis-pipeline` |
+| workbuddy 签到 | 1 结果（正确） | top1 = `.../workbuddy-office-checkin` |
+
+### 省 token（同一次查询，limit=5，UTF-8/3 估算）
+
+- L0 定位 764 tokens；L1 摘要 1,328 tokens；朴素（top5 全读全文）7,387 tokens；**L1 比朴素省 82.02%**。
+
+### 本轮修复：`embedding.enabled` 死开关
+
+验证中发现 `embedding.enabled` 原先只在配置里存在、没有任何代码读取，导致 `search_semantic_fallback`（默认 True）会在 `embedding.enabled=false` 时仍触发 embedding API 调用与费用。已修：`search_memory` 的语义兜底现在要求 `search_semantic_fallback=true` **且** `embedding.enabled=true` 才触发；显式 `semantic_search_memory` 工具不受此限（用户主动调用仍可用）。新增测试 `test_search_memory_respects_embedding_master_switch`。全量回归 326 passed。
+
+### 上线口径（必须说清）
+
+- 合并后**默认行为=纯词法**（因 `embedding.enabled=false`），召回维持现状（这批换说法查询大量 0 结果），**不会**擅自调 embedding、不产生费用。
+- 要让"稳定召回"真正生效，需**明确 opt-in**：`config.json` 设 `embedding.enabled=true`（并确保 api_key、向量索引最新），重启 MCP。此为独立决策，涉及外部 API 调用、延迟与费用，留待用户确认。
+- 语义不可用（未开/无密钥/索引缺失/API 失败）时静默回退词法，不报错、不阻塞。
