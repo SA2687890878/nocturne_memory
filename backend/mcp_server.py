@@ -914,6 +914,16 @@ async def search_memory(
             if token_budget < 0 or token_budget > 20000:
                 return "Error: token_budget must be between 0 and 20000."
 
+        # Semantic fallback is served by the embedding provider, so it must obey the
+        # same master switch that governs every other embedding request. Without this,
+        # users who leave `embedding.enabled=False` would still trigger embedding API
+        # calls (and cost) from ordinary weak search queries.
+        _embedding_cfg = _cfg.get("embedding")
+        _embedding_enabled = (
+            bool(_embedding_cfg.get("enabled"))
+            if isinstance(_embedding_cfg, dict)
+            else bool(_embedding_cfg)
+        )
         results, _recall_lane = await search_with_semantic_fallback(
             search,
             query,
@@ -923,7 +933,7 @@ async def search_memory(
             include_obsolete=include_obsolete,
             include_partial=include_partial,
             include_snippets=include_snippets,
-            semantic_enabled=bool(_cfg.get("search_semantic_fallback")),
+            semantic_enabled=bool(_cfg.get("search_semantic_fallback")) and _embedding_enabled,
         )
         if not results:
             scope = f"in '{domain}'" if domain else "across all domains"

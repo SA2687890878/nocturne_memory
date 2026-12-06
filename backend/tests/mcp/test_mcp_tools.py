@@ -920,3 +920,36 @@ async def test_search_memory_respects_summary_token_budget(mcp_module, graph_ser
     result = await mcp_module.search_memory("unique marker", token_budget=3)
     assert "Summary [TRUNCATED]" in result or "Summary [OMITTED]" in result
     assert "Body snippet:" not in result
+
+
+async def test_search_memory_respects_embedding_master_switch(mcp_module, monkeypatch):
+    captured = {}
+
+    async def fake_fallback(search, query, **kwargs):
+        captured["semantic_enabled"] = kwargs.get("semantic_enabled")
+        return [], "lexical"
+
+    monkeypatch.setattr(mcp_module, "search_with_semantic_fallback", fake_fallback)
+
+    original_get = mcp_module._cfg.get
+
+    def make_get(embedding_enabled):
+        def _get(key):
+            if key == "embedding":
+                return {"enabled": embedding_enabled, "api_key": "k"}
+            if key == "search_semantic_fallback":
+                return True
+            return original_get(key)
+
+        return _get
+
+    # When the embedding master switch is off, semantic fallback must not fire,
+    # even though search_semantic_fallback is enabled.
+    monkeypatch.setattr(mcp_module._cfg, "get", make_get(False))
+    await mcp_module.search_memory("any weak query")
+    assert captured["semantic_enabled"] is False
+
+    # When the embedding master switch is on, semantic fallback is allowed.
+    monkeypatch.setattr(mcp_module._cfg, "get", make_get(True))
+    await mcp_module.search_memory("any weak query")
+    assert captured["semantic_enabled"] is True
